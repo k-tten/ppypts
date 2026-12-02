@@ -1,0 +1,264 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function userPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    function groupPath(gid) {
+      return /databases/$(database)/documents/groups/$(gid);
+    }
+
+    function memberPath(gid, uid) {
+      return /databases/$(database)/documents/groups/$(gid)/members/$(uid);
+    }
+
+    function invitePath(code) {
+      return /databases/$(database)/documents/invites/$(code);
+    }
+
+    function changedOnly(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+
+    function validName(v) {
+      return v is string && v.size() > 0 && v.size() <= 50;
+    }
+
+    function isMember(gid) {
+      return signedIn() && exists(memberPath(gid, request.auth.uid));
+    }
+
+    function isOwner(gid) {
+      return isMember(gid)
+        && get(memberPath(gid, request.auth.uid)).data.role == 'owner';
+    }
+
+    function isMaster(gid) {
+      return signedIn() && exists(groupPath(gid))
+        && get(groupPath(gid)).data.masterUid == request.auth.uid;
+    }
+
+    // A group whose creator picked PUPPY has no master until an owner joins.
+    function isPendingCreator(gid) {
+      return signedIn() && exists(groupPath(gid))
+        && get(groupPath(gid)).data.masterUid == null
+        && get(groupPath(gid)).data.createdBy == request.auth.uid;
+    }
+
+    match /users/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['displayName', 'groupId'])
+        && request.resource.data.keys().hasAll(['displayName', 'groupId'])
+        && validName(request.resource.data.displayName)
+        && request.resource.data.groupId == null;
+
+      // groupId may only point at a group the user is a member of after the
+      // write, and may only be cleared once the membership is gone.
+      allow update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['displayName', 'groupId'])
+        && validName(request.resource.data.displayName)
+        && (
+          request.resource.data.groupId == resource.data.groupId
+          || (request.resource.data.groupId is string
+              && resource.data.groupId == null
+              && existsAfter(memberPath(request.resource.data.groupId, uid)))
+          || (request.resource.data.groupId == null
+              && (resource.data.groupId == null
+                  || !existsAfter(memberPath(resource.data.groupId, uid))))
+        );
+    }
+
+    match /invites/{code} {
+      // Codes are secret: single lookups only, no listing by arbitrary users.
+      allow get: if signedIn();
+
+      allow list: if signedIn()
+        && (isOwner(resource.data.groupId) || isPendingCreator(resource.data.groupId));
+
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['groupId', 'createdBy', 'role', 'claimsMaster', 'expiresAt', 'createdAt'])
+        && request.resource.data.keys().hasAll(['groupId', 'createdBy', 'role', 'claimsMaster', 'expiresAt', 'createdAt'])
+        && code.size() >= 10 && code.size() <= 40
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.role in ['owner', 'puppy']
+        && request.resource.data.claimsMaster is bool
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.expiresAt is timestamp
+        && request.resource.data.expiresAt > request.time
+        && request.resource.data.expiresAt <= request.time + duration.value(2, 'd')
+        && (
+          // First invite, created in the same batch as the group: the invitee
+          // always gets the opposite role of the creator.
+          (!exists(groupPath(request.resource.data.groupId))
+            && existsAfter(groupPath(request.resource.data.groupId))
+            && getAfter(groupPath(request.resource.data.groupId)).data.createdBy == request.auth.uid
+            && existsAfter(memberPath(request.resource.data.groupId, request.auth.uid))
+            && (
+              (getAfter(memberPath(request.resource.data.groupId, request.auth.uid)).data.role == 'owner'
+                && request.resource.data.role == 'puppy'
+                && request.resource.data.claimsMaster == false)
+              || (getAfter(memberPath(request.resource.data.groupId, request.auth.uid)).data.role == 'puppy'
+                && request.resource.data.role == 'owner'
+                && request.resource.data.claimsMaster == true)
+            ))
+          // Owners invite anyone as owner or puppy.
+          || (isOwner(request.resource.data.groupId)
+            && request.resource.data.claimsMaster == false)
+          // A pending group's creator (a puppy) can only invite its first owner.
+          || (isPendingCreator(request.resource.data.groupId)
+            && request.resource.data.role == 'owner'
+            && request.resource.data.claimsMaster == true)
+        );
+
+      allow delete: if signedIn() && (
+        isOwner(resource.data.groupId)
+        || isPendingCreator(resource.data.groupId)
+        // Consumed by a joiner in the same batch that creates their membership.
+        || (!exists(memberPath(resource.data.groupId, request.auth.uid))
+            && existsAfter(memberPath(resource.data.groupId, request.auth.uid)))
+      );
+    }
+
+    match /groups/{gid} {
+      allow get: if isMember(gid);
+
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['createdBy', 'createdAt', 'masterUid', 'earnText'])
+        && request.resource.data.keys().hasAll(['createdBy', 'createdAt', 'masterUid', 'earnText'])
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.earnText == ''
+        && existsAfter(memberPath(gid, request.auth.uid))
+        && (
+          (getAfter(memberPath(gid, request.auth.uid)).data.role == 'owner'
+            && request.resource.data.masterUid == request.auth.uid)
+          || (getAfter(memberPath(gid, request.auth.uid)).data.role == 'puppy'
+            && request.resource.data.masterUid == null)
+        )
+        && get(userPath(request.auth.uid)).data.groupId == null
+        && getAfter(userPath(request.auth.uid)).data.groupId == gid;
+
+      allow update: if signedIn() && (
+        // Owners edit the "how to earn points" text.
+        (isOwner(gid)
+          && changedOnly(['earnText'])
+          && request.resource.data.earnText is string
+          && request.resource.data.earnText.size() <= 2000)
+        // The master hands over to an existing owner.
+        || (resource.data.masterUid == request.auth.uid
+          && changedOnly(['masterUid'])
+          && request.resource.data.masterUid is string
+          && request.resource.data.masterUid != request.auth.uid
+          && exists(memberPath(gid, request.resource.data.masterUid))
+          && get(memberPath(gid, request.resource.data.masterUid)).data.role == 'owner'
+          && getAfter(memberPath(gid, request.resource.data.masterUid)).data.role == 'owner')
+        // The first owner to join a master-less group becomes its master.
+        || (resource.data.masterUid == null
+          && changedOnly(['masterUid'])
+          && request.resource.data.masterUid == request.auth.uid
+          && !exists(memberPath(gid, request.auth.uid))
+          && existsAfter(memberPath(gid, request.auth.uid))
+          && getAfter(memberPath(gid, request.auth.uid)).data.role == 'owner')
+      );
+
+      allow delete: if signedIn()
+        && (resource.data.masterUid == request.auth.uid
+          || (resource.data.masterUid == null && resource.data.createdBy == request.auth.uid));
+
+      match /members/{uid} {
+        allow get: if signedIn() && (request.auth.uid == uid || isMember(gid));
+        allow list: if isMember(gid);
+
+        allow create: if signedIn() && request.auth.uid == uid
+          && request.resource.data.keys().hasOnly(['role', 'points', 'displayName', 'joinedAt', 'inviteCode'])
+          && request.resource.data.keys().hasAll(['role', 'points', 'displayName', 'joinedAt'])
+          && request.resource.data.role in ['owner', 'puppy']
+          && request.resource.data.points == 0
+          && validName(request.resource.data.displayName)
+          && request.resource.data.joinedAt == request.time
+          && get(userPath(uid)).data.groupId == null
+          && getAfter(userPath(uid)).data.groupId == gid
+          && (
+            // Founding member, created together with the group.
+            (!exists(groupPath(gid))
+              && existsAfter(groupPath(gid))
+              && getAfter(groupPath(gid)).data.createdBy == uid
+              && !('inviteCode' in request.resource.data))
+            // Joining with a valid, single-use invite.
+            || (exists(groupPath(gid))
+              && request.resource.data.inviteCode is string
+              && get(invitePath(request.resource.data.inviteCode)).data.groupId == gid
+              && get(invitePath(request.resource.data.inviteCode)).data.role == request.resource.data.role
+              && get(invitePath(request.resource.data.inviteCode)).data.expiresAt > request.time
+              && !existsAfter(invitePath(request.resource.data.inviteCode))
+              && (get(invitePath(request.resource.data.inviteCode)).data.claimsMaster == false
+                  || getAfter(groupPath(gid)).data.masterUid == uid))
+          );
+
+        allow update: if signedIn() && (
+          // Owners add/subtract points of puppies (may go negative).
+          (changedOnly(['points'])
+            && resource.data.role == 'puppy'
+            && request.resource.data.points is int
+            && isOwner(gid))
+          // Owners promote puppies.
+          || (changedOnly(['role'])
+            && resource.data.role == 'puppy'
+            && request.resource.data.role == 'owner'
+            && isOwner(gid))
+          // The master demotes other owners.
+          || (changedOnly(['role'])
+            && resource.data.role == 'owner'
+            && request.resource.data.role == 'puppy'
+            && uid != request.auth.uid
+            && isMaster(gid))
+          // The master steps down, but only while handing over to another owner.
+          || (changedOnly(['role'])
+            && resource.data.role == 'owner'
+            && request.resource.data.role == 'puppy'
+            && uid == request.auth.uid
+            && isMaster(gid)
+            && getAfter(groupPath(gid)).data.masterUid != uid
+            && getAfter(memberPath(gid, getAfter(groupPath(gid)).data.masterUid)).data.role == 'owner')
+        );
+
+        allow delete: if signedIn() && (
+          // Leaving: a master may only leave by handing over or deleting the group.
+          (request.auth.uid == uid
+            && (!exists(groupPath(gid))
+              || get(groupPath(gid)).data.masterUid != uid
+              || !existsAfter(groupPath(gid))
+              || (getAfter(groupPath(gid)).data.masterUid != uid
+                && getAfter(memberPath(gid, getAfter(groupPath(gid)).data.masterUid)).data.role == 'owner')))
+          // Only the master kicks.
+          || (uid != request.auth.uid && isMaster(gid))
+        );
+      }
+
+      match /shop/{itemId} {
+        allow read: if isMember(gid);
+
+        allow create, update: if isOwner(gid)
+          && request.resource.data.keys().hasOnly(['name', 'description', 'cost'])
+          && request.resource.data.keys().hasAll(['name', 'description', 'cost'])
+          && request.resource.data.name is string
+          && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 60
+          && request.resource.data.description is string
+          && request.resource.data.description.size() <= 280
+          && request.resource.data.cost is int
+          && request.resource.data.cost >= 0;
+
+        allow delete: if isOwner(gid);
+      }
+    }
+  }
+}

@@ -1,0 +1,20 @@
+{
+    "name": "ppypts",
+    "version": "0.0.0",
+    "private": true,
+    "type": "module",
+    "scripts": {
+        "watch": "esbuild src/index.ts --tree-shaking=true --format=esm --target=esnext --bundle --sourcemap --outfile=dist/index.js --watch",
+        "build": "esbuild src/index.ts --tree-shaking=true --format=esm --target=esnext --bundle --sourcemap --minify --outfile=dist/index.js",
+        "typecheck": "tsc --noEmit"
+    },
+    "author": "k-tten <k-tten@tamu.edu>",
+    "license": "MIT",
+    "devDependencies": {
+        "esbuild": "0.28.2",
+        "typescript": "^7.0.2"
+    },
+    "dependencies": {
+        "firebase": "^11.10.0"
+    }
+}
