@@ -1,21 +1,31 @@
 :root {
     color-scheme: light dark;
-    --bg: #faf7f5;
-    --fg: #231f20;
+    /* Palette sampled from icon.png: orchid pink (#f070d0) and violet (#a050f0) */
+    --bg: #fbf7fd;
+    --fg: #231a2b;
     --card: #fff;
-    --border: #e4dcd8;
-    --accent: #ff1c73;
-    --muted: #7a6f6c;
+    --border: #e6d9ee;
+    --accent: #ff77d9;
+    --accent-hover: #ff5ccf;
+    --accent-2: #a050f0;
+    --accent-text: #c4209a;
+    --on-accent: #2a1230;
+    --muted: #75687f;
     --danger: #c62828;
+    --success: #2e7d32;
 }
 
 @media (prefers-color-scheme: dark) {
     :root {
-        --bg: #17141a;
-        --fg: #f3eeee;
-        --card: #211d26;
-        --border: #382f3f;
-        --muted: #a59aa0;
+        --bg: #16111c;
+        --fg: #f5eef8;
+        --card: #211a2a;
+        --border: #3b2f47;
+        --accent: #ff77d9;
+        --accent-hover: #ff93e1;
+        --accent-text: #ff77d9;
+        --muted: #a99bb5;
+        --success: #43a047;
     }
 }
 
@@ -40,6 +50,16 @@ h1,
 h2,
 h3 {
     margin: 0;
+}
+
+.top h1 {
+    display: flex;
+    align-items: center;
+}
+
+/* Centre on the cap height rather than the line box, which includes descender space. */
+.top h1 .badge {
+    transform: translateY(2px);
 }
 
 h2 {
@@ -122,7 +142,7 @@ h2 {
     font-weight: 600;
     text-transform: uppercase;
     background: var(--accent);
-    color: #fff;
+    color: var(--on-accent);
 }
 
 .who .badge {
@@ -132,7 +152,7 @@ h2 {
 .points {
     margin-left: 0.5rem;
     font-variant-numeric: tabular-nums;
-    color: var(--accent);
+    color: var(--accent-text);
     font-weight: 700;
 }
 
@@ -168,10 +188,12 @@ button {
 }
 
 input[type="text"],
-input[type="email"],
-input[type="password"],
 textarea {
     width: 100%;
+}
+
+textarea {
+    resize: none;
 }
 
 .row input[type="text"] {
@@ -187,7 +209,7 @@ button {
     cursor: pointer;
     background: var(--accent);
     border-color: var(--accent);
-    color: #fff;
+    color: var(--on-accent);
     font-weight: 600;
 }
 
@@ -203,12 +225,80 @@ button.danger {
     border-color: var(--danger);
 }
 
+button {
+    transition: background-color 0.15s, border-color 0.15s, color 0.15s, transform 0.05s, box-shadow 0.15s;
+}
+
+button:hover:not(:disabled) {
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+    box-shadow: 0 2px 8px color-mix(in srgb, var(--accent) 40%, transparent);
+}
+
+button.secondary:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    border-color: var(--accent);
+    box-shadow: none;
+}
+
+button.danger:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--danger) 12%, transparent);
+    border-color: var(--danger);
+    box-shadow: none;
+}
+
+button:active:not(:disabled) {
+    transform: scale(0.96);
+}
+
+button:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+    outline: 3px solid var(--accent-2);
+    outline-offset: 2px;
+}
+
+button.copied {
+    background: var(--success);
+    border-color: var(--success);
+    color: #fff;
+}
+
+button.failed {
+    background: var(--danger);
+    border-color: var(--danger);
+    color: #fff;
+}
+
 button.link {
     background: none;
     border: 0;
-    color: var(--accent);
+    color: var(--accent-text);
     padding: 0;
     text-align: left;
+}
+
+.ledger {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+}
+
+.ledger p {
+    margin: 0;
+}
+
+.ledger.pos strong {
+    color: var(--success);
+}
+
+.ledger.neg strong {
+    color: var(--danger);
 }
 
 code {

@@ -3,7 +3,7 @@ import { onSnapshot, type Unsubscribe } from "firebase/firestore";
 import * as api from "./api";
 import { h, type Child } from "./dom";
 import { auth } from "./firebase";
-import type { GroupDoc, Invite, Member, Role, ShopItem, UserDoc } from "./types";
+import type { GroupDoc, Invite, LedgerEntry, Member, Order, Role, ShopItem, UserDoc } from "./types";
 
 // ---- state ----
 
@@ -14,7 +14,9 @@ let me: Member | null = null;
 let members: Member[] = [];
 let shop: ShopItem[] = [];
 let invites: Invite[] = [];
-let authMode: "signin" | "signup" = "signin";
+let ledger: LedgerEntry[] = [];
+let orders: Order[] = [];
+let newOrderNotices: Order[] = [];
 let editingItem: string | null = null;
 let message = "";
 
@@ -24,6 +26,8 @@ let userUnsub: Unsubscribe | null = null;
 let groupUnsubs: Unsubscribe[] = [];
 let inviteUnsub: Unsubscribe | null = null;
 let inviteSubGid: string | null = null;
+let historyUnsubs: Unsubscribe[] = [];
+let historyKey: string | null = null;
 
 const app = document.getElementById("app") as HTMLElement;
 
@@ -36,10 +40,20 @@ function stopInvites(): void {
     invites = [];
 }
 
+function stopHistory(): void {
+    for (const u of historyUnsubs) u();
+    historyUnsubs = [];
+    historyKey = null;
+    ledger = [];
+    orders = [];
+    newOrderNotices = [];
+}
+
 function stopGroup(): void {
     for (const u of groupUnsubs) u();
     groupUnsubs = [];
     stopInvites();
+    stopHistory();
     subscribedGid = null;
     group = null;
     me = null;
@@ -85,6 +99,7 @@ function syncGroup(uid: string): void {
             }
             me = { uid, ...(snap.data() as Omit<Member, "uid">) };
             syncInvites();
+            syncHistory(uid);
             render();
         }, onErr),
         onSnapshot(api.groupRef(gid), (snap) => {
@@ -102,6 +117,42 @@ function syncGroup(uid: string): void {
             shop = snap.docs
                 .map((d) => ({ id: d.id, ...(d.data() as Omit<ShopItem, "id">) }))
                 .sort((a, b) => a.cost - b.cost || a.name.localeCompare(b.name));
+            render();
+        }, onErr),
+    ];
+}
+
+/** Owners see everything; puppies only their own ledger entries and orders. */
+function syncHistory(uid: string): void {
+    const gid = subscribedGid;
+    if (!gid || !me) return;
+    const scope = me.role === "owner" ? null : uid;
+    const key = `${gid}:${scope}`;
+    if (key === historyKey) return;
+    stopHistory();
+    historyKey = key;
+    const onErr = (err: unknown) => console.warn(err);
+    let firstOrders = true;
+    historyUnsubs = [
+        onSnapshot(api.ledgerQuery(gid, scope), (snap) => {
+            ledger = snap.docs
+                .map((d) => api.toLedger(d.id, d.data({ serverTimestamps: "estimate" })))
+                .filter((e) => e.createdAt.getTime() > Date.now() - api.LEDGER_TTL_MS)
+                .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+            render();
+        }, onErr),
+        onSnapshot(api.ordersQuery(gid, scope), (snap) => {
+            orders = snap.docs
+                .map((d) => api.toOrder(d.id, d.data({ serverTimestamps: "estimate" })))
+                .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+            if (scope === null && !firstOrders) {
+                for (const c of snap.docChanges()) {
+                    if (c.type === "added" && !c.doc.metadata.hasPendingWrites && c.doc.data()["status"] === "pending") {
+                        newOrderNotices.push(api.toOrder(c.doc.id, c.doc.data({ serverTimestamps: "estimate" })));
+                    }
+                }
+            }
+            firstOrders = false;
             render();
         }, onErr),
     ];
@@ -182,8 +233,8 @@ function select(key: string, options: [string, string][], fallback: string): HTM
     );
 }
 
-function button(label: string, onclick: () => void, cls = ""): HTMLButtonElement {
-    return h("button", { type: "button", class: cls, onclick }, label);
+function button(label: string, onclick: () => void, cls = "", disabled = false): HTMLButtonElement {
+    return h("button", { type: "button", class: cls, onclick, disabled }, label);
 }
 
 const card = (title: string, ...children: Child[]) =>
@@ -198,49 +249,7 @@ function parseInt0(value: string): number | null {
 // ---- views ----
 
 function authView(): HTMLElement {
-    const signup = authMode === "signup";
-    const submit = () => {
-        const email = draft("email").trim();
-        const password = draft("password");
-        if (signup) {
-            const name = draft("name").trim();
-            if (!name) return fail(new Error("Please enter a display name."));
-            run(() => api.signUp(name, email, password));
-        } else {
-            run(() => api.signIn(email, password));
-        }
-    };
-    return card(
-        signup ? "Create account" : "Sign in",
-        h(
-            "form",
-            {
-                class: "stack",
-                onsubmit: (e: Event) => {
-                    e.preventDefault();
-                    submit();
-                },
-            },
-            signup && input("name", { placeholder: "Display name", maxlength: 50, autocomplete: "nickname" }),
-            input("email", { type: "email", placeholder: "Email", autocomplete: "email" }),
-            input("password", {
-                type: "password",
-                placeholder: "Password",
-                autocomplete: signup ? "new-password" : "current-password",
-            }),
-            h("button", { type: "submit" }, signup ? "Create account" : "Sign in"),
-        ),
-        button("Continue with Google", () => run(() => api.signInWithGoogle()), "secondary"),
-        button(
-            signup ? "Have an account? Sign in" : "New here? Create an account",
-            () => {
-                authMode = signup ? "signin" : "signup";
-                message = "";
-                render();
-            },
-            "link",
-        ),
-    );
+    return card("Sign in", button("Continue with Google", () => run(() => api.signInWithGoogle())));
 }
 
 function noGroupView(u: User, p: UserDoc): HTMLElement {
@@ -304,7 +313,7 @@ function groupView(u: User, g: GroupDoc, self: Member): HTMLElement {
         const adjust = (sign: 1 | -1) => {
             const n = amount();
             if (n === null || n <= 0) return fail(new Error("Enter a whole number greater than 0."));
-            run(() => api.adjustPoints(gid, m.uid, sign * n));
+            run(() => api.adjustPoints(gid, m.uid, sign * n, { uid: u.uid, name: self.displayName }));
         };
         return h(
             "li",
@@ -313,7 +322,7 @@ function groupView(u: User, g: GroupDoc, self: Member): HTMLElement {
                 "div",
                 { class: "who" },
                 h("strong", null, m.displayName, isSelf ? " (you)" : ""),
-                h("span", { class: "badge" }, m.uid === g.masterUid ? "master owner" : m.role),
+                h("span", { class: "badge" }, m.uid === g.masterUid ? "master" : m.role),
                 m.role === "puppy" && h("span", { class: "points" }, `${m.points} pts`),
             ),
             h(
@@ -361,11 +370,22 @@ function groupView(u: User, g: GroupDoc, self: Member): HTMLElement {
         delete drafts["itemCost"];
     };
 
+    const canBuy = (it: ShopItem) => self.points > 0 && self.points > it.cost;
+
     const shopItem = (it: ShopItem): HTMLElement =>
         h(
             "li",
             { class: "item" },
             h("div", null, h("strong", null, it.name), h("span", { class: "points" }, `${it.cost} pts`), h("p", null, it.description)),
+            !isOwner &&
+                button(
+                    canBuy(it) ? "Buy" : "Not enough points",
+                    () =>
+                        confirm(`Buy "${it.name}" for ${it.cost} pts?`) &&
+                        run(() => api.buyItem(gid, u.uid, it.id, self.displayName)),
+                    canBuy(it) ? "" : "secondary",
+                    !canBuy(it),
+                ),
             isOwner &&
                 h(
                     "div",
@@ -415,7 +435,29 @@ function groupView(u: User, g: GroupDoc, self: Member): HTMLElement {
                         h(
                             "div",
                             { class: "row" },
-                            button("Copy", () => navigator.clipboard?.writeText(i.code), "secondary"),
+                            h(
+                                "button",
+                                {
+                                    type: "button",
+                                    class: "secondary",
+                                    onclick: async (e: Event) => {
+                                        const btn = e.currentTarget as HTMLButtonElement;
+                                        try {
+                                            await navigator.clipboard.writeText(i.code);
+                                            btn.textContent = "Copied ✓";
+                                            btn.classList.add("copied");
+                                        } catch {
+                                            btn.textContent = "Copy failed";
+                                            btn.classList.add("failed");
+                                        }
+                                        setTimeout(() => {
+                                            btn.textContent = "Copy";
+                                            btn.classList.remove("copied", "failed");
+                                        }, 1500);
+                                    },
+                                },
+                                "Copy",
+                            ),
                             button("Revoke", () => run(() => api.revokeInvite(i.code)), "danger"),
                         ),
                     ),
@@ -470,10 +512,87 @@ function groupView(u: User, g: GroupDoc, self: Member): HTMLElement {
         return card("Leave", ...parts);
     };
 
+    const fmtDelta = (n: number) => (n > 0 ? `+${n}` : String(n));
+
+    const noticeBanners = (): Child[] =>
+        newOrderNotices.map((o) =>
+            h(
+                "div",
+                { class: "notice row", role: "status" },
+                h("span", null, `🛒 ${o.displayName} bought "${o.itemName}" (${o.cost} pts)`),
+                button("Dismiss", () => {
+                    newOrderNotices = newOrderNotices.filter((n) => n.id !== o.id);
+                    render();
+                }, "secondary"),
+            ),
+        );
+
+    const ordersCard = (): HTMLElement => {
+        const pending = orders.filter((o) => o.status === "pending");
+        const done = orders.filter((o) => o.status === "done" && (!o.expiresAt || o.expiresAt.getTime() > Date.now()));
+        const row = (o: Order): HTMLElement =>
+            h(
+                "li",
+                { class: "item" },
+                h(
+                    "div",
+                    null,
+                    h("strong", null, o.itemName),
+                    h("span", { class: "points" }, `${o.cost} pts`),
+                    h("p", { class: "muted" }, `${isOwner ? o.displayName + " · " : ""}${o.createdAt.toLocaleString()}`),
+                ),
+                isOwner && o.status === "pending"
+                    ? button("Mark complete", () => run(() => api.completeOrder(gid, o.id, u.uid)))
+                    : h("span", { class: "badge" }, o.status === "done" ? "done" : "pending"),
+            );
+        return card(
+            isOwner ? "Purchases to do" : "Your purchases",
+            h("ul", { class: "list" }, ...(pending.length ? pending.map(row) : [h("li", { class: "muted" }, "Nothing pending.")])),
+            done.length > 0 && h("h3", null, "Completed"),
+            done.length > 0 && h("ul", { class: "list" }, ...done.slice(0, 20).map(row)),
+        );
+    };
+
+    const ledgerCard = (): HTMLElement =>
+        card(
+            isOwner ? "Points ledger" : "Your points ledger",
+            h(
+                "ul",
+                { class: "list" },
+                ...(ledger.length
+                    ? ledger.map((e) =>
+                          h(
+                              "li",
+                              { class: "item" },
+                              h(
+                                  "div",
+                                  null,
+                                  h("strong", null, e.reason),
+                                  h(
+                                      "p",
+                                      { class: "muted" },
+                                      `${isOwner ? (members.find((m) => m.uid === e.uid)?.displayName ?? "Former member") + " · " : ""}${
+                                          e.kind === "purchase" ? "purchase" : `by ${e.byName}`
+                                      } · ${e.createdAt.toLocaleString()}`,
+                                  ),
+                              ),
+                              h(
+                                  "div",
+                                  { class: e.delta < 0 ? "ledger neg" : "ledger pos" },
+                                  h("strong", null, `${fmtDelta(e.delta)} pts`),
+                                  h("p", { class: "muted" }, `balance ${e.balanceAfter}`),
+                              ),
+                          ),
+                      )
+                    : [h("li", { class: "muted" }, "No point changes yet.")]),
+            ),
+        );
+
     return h(
         "div",
         { class: "stack" },
-        topBar("Your group", isMaster ? "master owner" : self.role),
+        topBar("Your group", isMaster ? "master" : self.role),
+        ...noticeBanners(),
         g.masterUid === null &&
             h("p", { class: "notice" }, "Waiting for an owner to join. Share an invite code below."),
         card("Members", h("ul", { class: "list" }, ...members.map(memberRow))),
@@ -511,6 +630,8 @@ function groupView(u: User, g: GroupDoc, self: Member): HTMLElement {
                     ),
                 ),
         ),
+        ordersCard(),
+        ledgerCard(),
         canManageInvites() && inviteSection(),
         leaveSection(),
     );
@@ -546,6 +667,7 @@ function render(): void {
     }
 
     app.replaceChildren(view, message ? h("p", { class: "error", role: "alert" }, message) : "");
+    document.title = user ? "Your group" : "ppypts";
 
     if (key) {
         const el = app.querySelector<HTMLElement>(`[data-key="${CSS.escape(key)}"]`);

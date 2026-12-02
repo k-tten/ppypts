@@ -19,6 +19,18 @@ service cloud.firestore {
       return /databases/$(database)/documents/groups/$(gid)/members/$(uid);
     }
 
+    function ledgerPath(gid, id) {
+      return /databases/$(database)/documents/groups/$(gid)/ledger/$(id);
+    }
+
+    function orderPath(gid, id) {
+      return /databases/$(database)/documents/groups/$(gid)/orders/$(id);
+    }
+
+    function shopPath(gid, id) {
+      return /databases/$(database)/documents/groups/$(gid)/shop/$(id);
+    }
+
     function invitePath(code) {
       return /databases/$(database)/documents/invites/$(code);
     }
@@ -205,11 +217,40 @@ service cloud.firestore {
           );
 
         allow update: if signedIn() && (
-          // Owners add/subtract points of puppies (may go negative).
-          (changedOnly(['points'])
+          // Owners add/subtract points of puppies (may go negative); every change
+          // must come with a matching ledger entry written in the same batch.
+          (changedOnly(['points', 'lastLedger'])
+            && resource.data.role == 'puppy'
+            && isOwner(gid)
+            && request.resource.data.points is int
+            && request.resource.data.lastLedger is string
+            && !exists(ledgerPath(gid, request.resource.data.lastLedger))
+            && getAfter(ledgerPath(gid, request.resource.data.lastLedger)).data.kind == 'adjust'
+            && getAfter(ledgerPath(gid, request.resource.data.lastLedger)).data.uid == uid
+            && getAfter(ledgerPath(gid, request.resource.data.lastLedger)).data.by == request.auth.uid
+            && getAfter(ledgerPath(gid, request.resource.data.lastLedger)).data.balanceAfter == request.resource.data.points
+            && getAfter(ledgerPath(gid, request.resource.data.lastLedger)).data.delta
+                == request.resource.data.points - resource.data.points)
+          // Puppies spend their own points on a shop item: balance must be
+          // positive and greater than the cost, and an order is created too.
+          || (changedOnly(['points', 'lastLedger'])
+            && request.auth.uid == uid
             && resource.data.role == 'puppy'
             && request.resource.data.points is int
-            && isOwner(gid))
+            && request.resource.data.lastLedger is string
+            && !exists(ledgerPath(gid, request.resource.data.lastLedger))
+            && getAfter(ledgerPath(gid, request.resource.data.lastLedger)).data.kind == 'purchase'
+            && getAfter(ledgerPath(gid, request.resource.data.lastLedger)).data.uid == uid
+            && getAfter(ledgerPath(gid, request.resource.data.lastLedger)).data.by == uid
+            && exists(shopPath(gid, getAfter(ledgerPath(gid, request.resource.data.lastLedger)).data.itemId))
+            && resource.data.points > 0
+            && resource.data.points > get(shopPath(gid, getAfter(ledgerPath(gid, request.resource.data.lastLedger)).data.itemId)).data.cost
+            && request.resource.data.points
+                == resource.data.points - get(shopPath(gid, getAfter(ledgerPath(gid, request.resource.data.lastLedger)).data.itemId)).data.cost
+            && getAfter(ledgerPath(gid, request.resource.data.lastLedger)).data.delta
+                == -get(shopPath(gid, getAfter(ledgerPath(gid, request.resource.data.lastLedger)).data.itemId)).data.cost
+            && getAfter(ledgerPath(gid, request.resource.data.lastLedger)).data.balanceAfter == request.resource.data.points
+            && existsAfter(orderPath(gid, request.resource.data.lastLedger)))
           // Owners promote puppies.
           || (changedOnly(['role'])
             && resource.data.role == 'puppy'
@@ -258,6 +299,67 @@ service cloud.firestore {
           && request.resource.data.cost >= 0;
 
         allow delete: if isOwner(gid);
+      }
+
+      // Append-only record of every point change.
+      match /ledger/{entryId} {
+        allow read: if isOwner(gid)
+          || (isMember(gid) && resource.data.uid == request.auth.uid);
+
+        allow create: if signedIn()
+          && request.resource.data.keys().hasOnly(['uid', 'kind', 'delta', 'balanceAfter', 'reason', 'itemId', 'by', 'byName', 'createdAt', 'expireAt'])
+          && request.resource.data.keys().hasAll(['uid', 'kind', 'delta', 'balanceAfter', 'reason', 'by', 'byName', 'createdAt', 'expireAt'])
+          && request.resource.data.by == request.auth.uid
+          && request.resource.data.delta is int
+          && request.resource.data.balanceAfter is int
+          && request.resource.data.reason is string && request.resource.data.reason.size() <= 120
+          && validName(request.resource.data.byName)
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.expireAt is timestamp
+          && request.resource.data.expireAt > request.time + duration.value(6, 'd')
+          && request.resource.data.expireAt <= request.time + duration.value(8, 'd')
+          && existsAfter(memberPath(gid, request.resource.data.uid))
+          && getAfter(memberPath(gid, request.resource.data.uid)).data.lastLedger == entryId
+          && getAfter(memberPath(gid, request.resource.data.uid)).data.points == request.resource.data.balanceAfter
+          && (
+            (request.resource.data.kind == 'adjust' && isOwner(gid))
+            || (request.resource.data.kind == 'purchase'
+                && request.resource.data.uid == request.auth.uid
+                && request.resource.data.itemId is string)
+          );
+
+        allow delete: if isMaster(gid);
+      }
+
+      match /orders/{orderId} {
+        allow read: if isOwner(gid)
+          || (isMember(gid) && resource.data.uid == request.auth.uid);
+
+        allow create: if signedIn()
+          && request.resource.data.keys().hasOnly(['uid', 'displayName', 'itemId', 'itemName', 'cost', 'status', 'createdAt'])
+          && request.resource.data.keys().hasAll(['uid', 'displayName', 'itemId', 'itemName', 'cost', 'status', 'createdAt'])
+          && request.resource.data.uid == request.auth.uid
+          && request.resource.data.status == 'pending'
+          && request.resource.data.createdAt == request.time
+          && getAfter(memberPath(gid, request.auth.uid)).data.lastLedger == orderId
+          && getAfter(ledgerPath(gid, orderId)).data.kind == 'purchase'
+          && getAfter(ledgerPath(gid, orderId)).data.itemId == request.resource.data.itemId
+          && getAfter(ledgerPath(gid, orderId)).data.delta == -request.resource.data.cost
+          && get(shopPath(gid, request.resource.data.itemId)).data.cost == request.resource.data.cost
+          && get(shopPath(gid, request.resource.data.itemId)).data.name == request.resource.data.itemName;
+
+        // Owners tick purchases off their todo list.
+        allow update: if isOwner(gid)
+          && resource.data.status == 'pending'
+          && changedOnly(['status', 'completedBy', 'completedAt', 'expireAt'])
+          && request.resource.data.status == 'done'
+          && request.resource.data.completedBy == request.auth.uid
+          && request.resource.data.completedAt == request.time
+          && request.resource.data.expireAt is timestamp
+          && request.resource.data.expireAt > request.time + duration.value(6, 'd')
+          && request.resource.data.expireAt <= request.time + duration.value(8, 'd');
+
+        allow delete: if isMaster(gid);
       }
     }
   }

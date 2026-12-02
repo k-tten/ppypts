@@ -18,6 +18,30 @@ export interface Member {
     displayName: string;
 }
 
+export interface LedgerEntry {
+    id: string;
+    uid: string;
+    kind: "adjust" | "purchase";
+    delta: number;
+    balanceAfter: number;
+    reason: string;
+    by: string;
+    byName: string;
+    createdAt: Date;
+}
+
+export interface Order {
+    id: string;
+    uid: string;
+    displayName: string;
+    itemId: string;
+    itemName: string;
+    cost: number;
+    status: "pending" | "done";
+    expiresAt: Date | null;
+    createdAt: Date;
+}
+
 export interface ShopItem {
     id: string;
     name: string;
