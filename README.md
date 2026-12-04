@@ -1,3 +1,5 @@
+![ppy](banner.png)
+
 # ppypts
 
 TypeScript + esbuild app backed by Firebase Auth and Firestore.
